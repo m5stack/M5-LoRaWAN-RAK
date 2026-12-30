@@ -7,17 +7,38 @@
 #include <M5Unified.h>
 #include "rak3172_lorawan.hpp"
 
-// 470
+// U184-AS923. Check local channel, antenna, power and airtime limits before enabling TX.
+// Disable any saved auto-join on the module. This switch only controls the sketch.
+constexpr bool kEnableTx        = false;
+constexpr uint8_t kDataRate     = 4;  // AS923 DR4: SF8, 125 kHz
+constexpr uint8_t kTxPowerIndex = 7;  // AS923: nominal 2 dBm EIRP
+
+// Replace the placeholders with hexadecimal OTAA credentials.
 #define DEVEUI "****************"
 #define APPEUI "****************"
 #define APPKEY "********************************"
-
-// get or set the channel mask to close or open the channel (only for US915, AU915, CN470)
-#define CHANNEL_MASK "0400"
-#define TX           21
-#define RX           22
+#define TX     21
+#define RX     22
 
 RAK3172LoRaWAN lorawan;
+bool radioReady    = false;
+bool joinRequested = false;
+
+bool matchesSetting(String value, int expected)
+{
+    value.trim();
+    return value == String(expected);
+}
+
+bool radioSettingsMatch()
+{
+    String band = lorawan.getBAND();
+    band.trim();
+    return (band == AS923_1_JP_LBT || band == AS923_1 || band == "8-1") &&
+           matchesSetting(lorawan.getCommand("AT+LBT=?"), 1) && matchesSetting(lorawan.getADR(), 0) &&
+           matchesSetting(lorawan.getCommand("AT+DR=?"), kDataRate) &&
+           matchesSetting(lorawan.getOutPower(), kTxPowerIndex);
+}
 
 void joinCallback(bool status)
 {
@@ -25,13 +46,9 @@ void joinCallback(bool status)
         Serial.println("[LoRaWAN] Join network successful!");
         Serial.println("Device EUI: " + String(DEVEUI));
     } else {
+        joinRequested = false;
         Serial.println("[LoRaWAN] Join network failed!");
     }
-}
-
-void sendCallback()
-{
-    Serial.println("[LoRaWAN] Uplink confirmed by server");
 }
 
 void errorCallback(char* error)
@@ -40,79 +57,70 @@ void errorCallback(char* error)
     Serial.println(error);
 }
 
-void LoRaWANLoopTask(void* arg)
-{
-    while (1) {
-        lorawan.update();
-        vTaskDelay(5);
-    }
-}
-
 void setup()
 {
     M5.begin();
     Serial.begin(115200);
-    Serial.println("[Init] Initializing LoRaWAN module...");
-    while (!lorawan.init(&Serial2, RX, TX, RAK3172_BPS_115200)) {
-        Serial.println("[Init] Failed to initialize module, retrying...");
-        delay(1000);
+    if (!kEnableTx) {
+        Serial.println("TX disabled. Set the OTAA credentials and kEnableTx to start.");
+        return;
     }
-    Serial.println("Device Init OK");
-    Serial.print("[Config] Setting band to CN470...");
-    // get or set the channel mask to close or open the channel (only for US915, AU915, CN470)
-    while (!lorawan.setBAND(CN470, CHANNEL_MASK)) {
-        Serial.println(" failed, retrying...");
-        delay(1000);
+    if (!checkString(DEVEUI, 16) || !checkString(APPEUI, 16) || !checkString(APPKEY, 32)) {
+        Serial.println("Invalid OTAA credentials. Check DEVEUI, APPEUI and APPKEY.");
+        return;
     }
-    Serial.print("[Config] Setting OTAA parameters...");
-    while (!lorawan.setOTAA(DEVEUI, APPEUI, APPKEY)) {
-        Serial.println(" failed, retrying...");
-        delay(1000);
+
+    // RUI3 uses AS923-1 with a separate listen-before-talk (LBT) setting.
+    // Disable adaptive data rate to keep the selected uplink power and DR.
+    if (!lorawan.init(&Serial2, RX, TX, RAK3172_BPS_115200) || !lorawan.setBAND(AS923_1) ||
+        !lorawan.setOTAA(DEVEUI, APPEUI, APPKEY) || !lorawan.setMode(CLASS_A) || !lorawan.setLBT(true) ||
+        !lorawan.setADR(false) || !lorawan.setDR(kDataRate) || !lorawan.setOutPower(kTxPowerIndex) ||
+        !lorawan.setLinkCheck(ALLWAYS_LINKCHECK)) {
+        Serial.println("OTAA setup failed. Sending disabled.");
+        return;
     }
-    Serial.print("[Config] Setting device mode to CLASS_A...");
-    while (!lorawan.setMode(CLASS_A)) {
-        Serial.println(" failed, retrying...");
-        delay(1000);
-    }
-    Serial.print("[Config] Setting data rate to DR4...");
-    while (!lorawan.setDR(4)) {
-        Serial.println(" failed, retrying...");
-        delay(1000);
-    }
-    Serial.println("[Config] Data rate set successfully.");
-    while (!lorawan.setLinkCheck(ALLWAYS_LINKCHECK)) {
-        delay(1000);
-    }
-    Serial.println("[Config] Data rate set successfully.");
-    Serial.println("[Info] Attempting to join the network...");
-    if (lorawan.join(true, false, 10, 10)) {
-        Serial.println("Start Join...");
-    } else {
-        Serial.println("Join Fail");
-    }
-    lorawan.onSend(sendCallback);
+
     lorawan.onJoin(joinCallback);
     lorawan.onError(errorCallback);
-    Serial.println("set Init OK");
-    xTaskCreate(LoRaWANLoopTask, "LoRaWANLoopTask", 1024 * 10, NULL, 5, NULL);
+    radioReady = true;
+    Serial.println("OTAA ready. Press A to join, then B to send.");
 }
 
 void loop()
 {
     M5.update();
-    if (M5.BtnA.wasReleased()) {
-        if (lorawan.join(true, false, 10, 10)) {
-            Serial.println("Start Join...");
-        } else {
-            Serial.println("Join Fail");
-        }
+    if (!radioReady) {
+        return;
     }
-    if (M5.BtnB.wasReleased()) {
+    if (Serial2.available()) {
+        lorawan.update();
+    }
+    if (M5.BtnA.wasReleased()) {
+        if (!matchesSetting(lorawan.getNetworkState(), 0)) {
+            Serial.println("Already joined or unable to read network state.");
+            return;
+        }
+        if (!radioSettingsMatch()) {
+            Serial.println("Cannot verify radio settings. Join skipped.");
+            return;
+        }
+        // Request one join without auto-join on power-up.
+        joinRequested = lorawan.join(true, false, 8, 0);
+        Serial.println(joinRequested ? "Join requested." : "Join request failed.");
+    } else if (M5.BtnB.wasReleased()) {
+        if (!joinRequested || !matchesSetting(lorawan.getNetworkState(), 1)) {
+            Serial.println("Join the network before sending.");
+            return;
+        }
+        if (!radioSettingsMatch()) {
+            Serial.println("Cannot verify radio settings. Uplink skipped.");
+            return;
+        }
         String data = "UPlink LoRaWAN Frame: " + String(millis());
         if (lorawan.send(data)) {
-            Serial.println("send Successful");
+            Serial.println("Uplink accepted by module.");
         } else {
-            Serial.println("send fail");
+            Serial.println("Uplink request failed.");
         }
     }
     if (lorawan.available()) {
@@ -135,9 +143,5 @@ void loop()
             Serial.println();
         }
         lorawan.flush();
-    }
-    if (Serial.available()) {             // If the serial port reads data.
-        String ch = Serial.readString();  // Copy the data read from the serial port
-        lorawan.sendCommand(ch);
     }
 }

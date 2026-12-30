@@ -7,14 +7,37 @@
 #include <M5Unified.h>
 #include "rak3172_lorawan.hpp"
 
-// ABP Parameters
-#define DEVADDR "***********"             // Device Address
-#define APPSKEY "**********************"  // Application Session Key
-#define NWKSKEY "**********************"  // Network Session Ke
+// U184-AS923. Check local channel, antenna, power and airtime limits before enabling TX.
+// Disable any saved auto-join on the module. This switch only controls the sketch.
+constexpr bool kEnableTx        = false;
+constexpr uint8_t kDataRate     = 4;  // AS923 DR4: SF8, 125 kHz
+constexpr uint8_t kTxPowerIndex = 7;  // AS923: nominal 2 dBm EIRP
+
+// Replace the placeholders with hexadecimal ABP credentials.
+#define DEVADDR "********"
+#define APPSKEY "********************************"
+#define NWKSKEY "********************************"
 #define TX      5
 #define RX      6
 
 RAK3172LoRaWAN lorawan;
+bool radioReady = false;
+
+bool matchesSetting(String value, int expected)
+{
+    value.trim();
+    return value == String(expected);
+}
+
+bool radioSettingsMatch()
+{
+    String band = lorawan.getBAND();
+    band.trim();
+    return (band == AS923_1_JP_LBT || band == AS923_1 || band == "8-1") &&
+           matchesSetting(lorawan.getCommand("AT+LBT=?"), 1) && matchesSetting(lorawan.getADR(), 0) &&
+           matchesSetting(lorawan.getCommand("AT+DR=?"), kDataRate) &&
+           matchesSetting(lorawan.getOutPower(), kTxPowerIndex);
+}
 
 void errorCallback(char* error)
 {
@@ -22,68 +45,55 @@ void errorCallback(char* error)
     Serial.println(error);
 }
 
-void LoRaWANLoopTask(void* arg)
-{
-    while (1) {
-        lorawan.update();
-        vTaskDelay(5);
-    }
-}
-
 void setup()
 {
     M5.begin();
     Serial.begin(115200);
-    while (!lorawan.init(&Serial2, RX, TX, RAK3172_BPS_115200)) {
-        Serial.println("[Init] Failed to initialize module, retrying...");
-        delay(1000);
+    if (!kEnableTx) {
+        Serial.println("TX disabled. Set the ABP credentials and kEnableTx to start.");
+        return;
     }
-    Serial.println("Device Init OK");
-    Serial.println("[Config] Setting band to  EU868...");
-    // get or set the channel mask to close or open the channel (only for US915, AU915, CN470)
-    while (!lorawan.setBAND(EU868)) {
-        Serial.println(" failed, retrying...");
-        delay(1000);
+    if (!checkString(DEVADDR, 8) || !checkString(NWKSKEY, 32) || !checkString(APPSKEY, 32)) {
+        Serial.println("Invalid ABP credentials. Check DEVADDR, NWKSKEY and APPSKEY.");
+        return;
     }
-    Serial.println("[Config] Band set successfully.");
-    Serial.println("[Config] Setting ABP parameters...");
-    while (!lorawan.setABP(DEVADDR, NWKSKEY, APPSKEY)) {
-        delay(1000);
+
+    // RUI3 uses AS923-1 with a separate listen-before-talk (LBT) setting.
+    // Disable adaptive data rate to keep the selected uplink power and DR.
+    if (!lorawan.init(&Serial2, RX, TX, RAK3172_BPS_115200) || !lorawan.setBAND(AS923_1) ||
+        !lorawan.setABP(DEVADDR, NWKSKEY, APPSKEY) || !lorawan.setMode(CLASS_C) || !lorawan.setLBT(true) ||
+        !lorawan.setADR(false) || !lorawan.setDR(kDataRate) || !lorawan.setOutPower(kTxPowerIndex) ||
+        !lorawan.setLinkCheck(ALLWAYS_LINKCHECK)) {
+        Serial.println("ABP setup failed. Sending disabled.");
+        return;
     }
-    Serial.println("[Config] ABP parameters set successfully.");
-    // Set device mode
-    Serial.println("[Config] Setting device mode to CLASS_C...");
-    while (!lorawan.setMode(CLASS_C)) {
-        Serial.println(" failed, retrying...");
-        delay(1000);
-    }
-    Serial.println("[Config] Setting data rate to DR4...");
-    while (!lorawan.setDR(4)) {
-        Serial.println(" failed, retrying...");
-        delay(1000);
-    }
-    Serial.println("[Config] Setting link check...");
-    while (!lorawan.setLinkCheck(ALLWAYS_LINKCHECK)) {
-        Serial.println(" failed, retrying...");
-        delay(1000);
-    }
-    Serial.println("[Config] Link check set successfully.");
+
     lorawan.onError(errorCallback);
-    Serial.println("set Init OK");
-    xTaskCreate(LoRaWANLoopTask, "LoRaWANLoopTask", 1024 * 10, NULL, 5, NULL);
+    radioReady = true;
+    Serial.println("ABP ready. Press A to send.");
 }
 
 void loop()
 {
     M5.update();
+    if (!radioReady) {
+        return;
+    }
+    if (Serial2.available()) {
+        lorawan.update();
+    }
     if (M5.BtnA.wasReleased()) {
+        if (!radioSettingsMatch()) {
+            Serial.println("Cannot verify radio settings. Uplink skipped.");
+            return;
+        }
         String data = "UPlink LoRaWAN Frame: " + String(millis());
         Serial.print("[Info] Attempting to send data: ");
         Serial.println(data);
         if (lorawan.send(data)) {
-            Serial.println("send Successful");
+            Serial.println("Uplink accepted by module.");
         } else {
-            Serial.println("send fail");
+            Serial.println("Uplink request failed.");
         }
     }
     if (lorawan.available()) {
@@ -106,9 +116,5 @@ void loop()
             Serial.println();
         }
         lorawan.flush();
-    }
-    if (Serial.available()) {             // If the serial port reads data.
-        String ch = Serial.readString();  // Copy the data read from the serial port
-        lorawan.sendCommand(ch);
     }
 }
