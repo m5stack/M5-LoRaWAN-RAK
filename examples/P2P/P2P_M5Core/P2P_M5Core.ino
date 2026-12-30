@@ -12,16 +12,52 @@
 #include <M5Unified.h>
 #include "rak3172_p2p.hpp"
 
-#define LORA_FREQ         915E6
-#define LORA_CONFIG_PRLEN 8
-#define LORA_CONFIG_PWR   22
+// Defaults for U184-AS923. Match the frequency and SF on both units.
+// Before enabling TX, check the approved channel, antenna, power and airtime.
+// This P2P example does not implement listen-before-talk or track airtime.
+constexpr bool kEnableTx      = false;
+constexpr long kFrequencyHz   = 923200000L;
+constexpr int kPowerDbm       = 5;
+constexpr int kCodingRate     = 0;  // 4/5
+constexpr int kPreambleLength = 8;
 
 RAK3172P2P lora;
+bool radioReady = false;
+int msgCount    = 0;
 
-int msgCount = 0;
-int cr       = 0;
-int sf       = 12;
-int bw       = 125;
+bool matchesSetting(String value, long expected)
+{
+    value.trim();
+    return value == String(expected);
+}
+
+bool applySettings(int sf)
+{
+    // Stop continuous reception before changing the radio settings.
+    if (!lora.setMode(P2P_RX_MODE, 0)) {
+        return false;
+    }
+
+    // RUI3 reports bandwidth in kHz or as an index (0 = 125 kHz).
+    String bw = lora.getCommand("AT+PBW=?");
+    bw.trim();
+    const bool indexed = bw.length() == 1 && isDigit(bw[0]);
+    if (!indexed && bw != "125" && bw != "250" && bw != "500") {
+        return false;
+    }
+    const int bw125 = indexed ? 0 : 125;
+    if (!lora.config(kFrequencyHz, sf, bw125, kCodingRate, kPreambleLength, kPowerDbm)) {
+        return false;
+    }
+
+    if (!kEnableTx) {
+        return lora.setMode(P2P_RX_MODE, 65534);  // Continuous RX only.
+    }
+
+    return matchesSetting(lora.getFreq(), kFrequencyHz) && matchesSetting(lora.getSpreadingFactor(), sf) &&
+           matchesSetting(lora.getCommand("AT+PBW=?"), bw125) && matchesSetting(lora.getOutPower(), kPowerDbm) &&
+           lora.setMode(P2P_TX_RX_MODE);
+}
 
 void LoRaLoopTask(void* arg)
 {
@@ -39,6 +75,17 @@ void beep()
     }
 }
 
+void configureRadio(int sf)
+{
+    radioReady = applySettings(sf);
+    if (!radioReady) {
+        Serial.println("P2P setup failed. Sending disabled.");
+        return;
+    }
+    Serial.printf("SF%d, 125 kHz, %s\n", sf, kEnableTx ? "TX/RX" : "receive only");
+    beep();
+}
+
 void setup()
 {
     M5.begin();
@@ -47,11 +94,7 @@ void setup()
         delay(1000);
     }
 
-    if (lora.config(LORA_FREQ, sf, bw, cr, LORA_CONFIG_PRLEN, LORA_CONFIG_PWR)) {
-        beep();
-    }
-
-    lora.setMode(P2P_TX_RX_MODE);
+    configureRadio(8);
     xTaskCreate(LoRaLoopTask, "LoRaLoopTask", 1024 * 10, NULL, 2, NULL);
 }
 
@@ -59,25 +102,10 @@ void loop()
 {
     M5.update();
     if (M5.BtnB.wasReleased()) {
-        sf = 7;
-        bw = 500;
-        lora.setMode(P2P_RX_MODE, 0);
-        if (lora.config(LORA_FREQ, sf, bw, cr, LORA_CONFIG_PRLEN, LORA_CONFIG_PWR)) {
-            beep();
-        }
-        lora.setMode(P2P_TX_RX_MODE);
-    }
-    if (M5.BtnC.wasReleased()) {
-        sf = 12;
-        bw = 125;
-        lora.setMode(P2P_RX_MODE, 0);
-        if (lora.config(LORA_FREQ, sf, bw, cr, LORA_CONFIG_PRLEN, LORA_CONFIG_PWR)) {
-            beep();
-        }
-        lora.setMode(P2P_TX_RX_MODE);
-    }
-
-    if (M5.BtnA.wasReleased()) {
+        configureRadio(7);
+    } else if (M5.BtnC.wasReleased()) {
+        configureRadio(8);
+    } else if (kEnableTx && radioReady && M5.BtnA.wasReleased()) {
         String message = "Hello World: " + String(msgCount);
         if (lora.print(message.c_str())) {
             beep();
